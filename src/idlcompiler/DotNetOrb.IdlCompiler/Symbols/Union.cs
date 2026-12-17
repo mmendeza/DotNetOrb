@@ -109,24 +109,88 @@ namespace DotNetOrb.IdlCompiler.Symbols
             sw.WriteLine($"{indent}{FullHelperName}.Insert({anyName}, {varName});");
         }
 
+        private IEnumerable<CaseStatement> Cases => NamingScope.Symbols.Values.OfType<CaseStatement>();
+        private bool HasExplicitDefault => Cases.Any(c => c.IsDefault);
+
+        private bool NeedsDiscriminatorConstructor => Cases.Any(c => c.IsDefault || c.CaseLabels.Count > 1);
+
+        private static string LabelValue(object label) => label switch
+        {
+            Enumerator e => e.MappedType,
+            BooleanLiteral b => (bool)b.GetValue() ? "true" : "false",
+            _ => label.ToString()
+        };
+
+        // Choose a valid discriminator when assigning a default member from another branch.
+        private string DefaultLabel()
+        {
+            var labels = Cases.SelectMany(c => c.CaseLabels).ToList();
+            var type = Discriminator is TypeDefinition alias ? alias.ResolveDataType() : Discriminator;
+            if (type is Enumeration enumeration)
+            {
+                return enumeration.Enumerators.First(e => !labels.Contains(e)).MappedType;
+            }
+            if (type.MappedType == "bool")
+            {
+                return labels.Any(l => LabelValue(l) == "false") ? "true" : "false";
+            }
+            var used = labels.Cast<Literal>().Select(l => l.GetValue() is char ch
+                ? (decimal)ch : Convert.ToDecimal(l.GetValue())).ToHashSet();
+            int candidate = 0;
+            while (used.Contains(candidate))
+            {
+                candidate++;
+            }
+            if ((type.MappedType == "short" && candidate > short.MaxValue) ||
+                (type.MappedType == "sbyte" && candidate > sbyte.MaxValue))
+            {
+                candidate = -1;
+                while (used.Contains(candidate)) candidate--;
+            }
+            return $"({type.MappedType})({candidate})";
+        }
+
+        private static void PrintLabels(string indent, TextWriter sw, CaseStatement c)
+        {
+            foreach (var label in c.CaseLabels)
+            {
+                var value = LabelValue(label);
+                sw.WriteLine($"{indent}case {value}:");
+            }
+        }
+
+        private void PrintSetDefault(string indent, TextWriter sw)
+        {
+            sw.WriteLine($"{indent}public void SetDefault({Discriminator.MappedType} discriminator)");
+            sw.WriteLine($"{indent}{{");
+            var type = Discriminator is TypeDefinition alias ? alias.ResolveDataType() : Discriminator;
+            if (type is Enumeration)
+            {
+                sw.WriteLine($"{indent}\tif (!System.Enum.IsDefined(typeof({type.MappedType}), discriminator))");
+                sw.WriteLine($"{indent}\t\tthrow new CORBA.BadParam();");
+            }
+            sw.WriteLine($"{indent}\tswitch (discriminator)");
+            sw.WriteLine($"{indent}\t{{");
+            foreach (var c in Cases)
+            {
+                PrintLabels(indent + "\t\t", sw, c);
+            }
+            sw.WriteLine($"{indent}\t\t\tthrow new CORBA.BadParam();");
+            sw.WriteLine($"{indent}\t\tdefault:");
+            sw.WriteLine($"{indent}\t\t\t_Discriminator = discriminator;");
+            sw.WriteLine($"{indent}\t\t\tbreak;");
+            sw.WriteLine($"{indent}\t}}");
+            sw.WriteLine($"{indent}}}");
+            sw.WriteLine();
+        }
+
         private void PrintReadCaseStatements(string indent, TextWriter sw, string streamName, string varName)
         {            
             foreach (IDLSymbol child in NamingScope.Symbols.Values)
             {
                 if (child is CaseStatement c)
                 {
-                    foreach (var lbl in c.CaseLabels)
-                    {
-                        if (lbl is Literal literal)
-                        {
-                            sw.WriteLine($"{indent}case {literal.ToString()}:");
-                        }
-                        else if (lbl is Enumerator enumerator)
-                        {
-                            sw.WriteLine($"{indent}case {enumerator.MappedType}:");
-                        }
-                        
-                    }
+                    PrintLabels(indent, sw, c);
                     if (c.IsDefault)
                     {
                         sw.WriteLine($"{indent}default:");
@@ -145,17 +209,7 @@ namespace DotNetOrb.IdlCompiler.Symbols
             {
                 if (child is CaseStatement c)
                 {
-                    foreach (var lbl in c.CaseLabels)
-                    {
-                        if (lbl is Literal literal)
-                        {
-                            sw.WriteLine($"{indent}case {literal.ToString()}:");
-                        }
-                        else if (lbl is Enumerator enumerator)
-                        {
-                            sw.WriteLine($"{indent}case {enumerator.MappedType}:");
-                        }
-                    }
+                    PrintLabels(indent, sw, c);
                     if (c.IsDefault)
                     {
                         sw.WriteLine($"{indent}default:");
@@ -181,7 +235,7 @@ namespace DotNetOrb.IdlCompiler.Symbols
                         stream.WriteLine($"{indent}anyLabel = CORBA.ORB.Init().CreateAny();");
                         if (lbl is Literal literal)
                         {
-                            Discriminator.PrintInsert($"{indent}", stream, "anyLabel", literal.GetValue().ToString());
+                            Discriminator.PrintInsert($"{indent}", stream, "anyLabel", LabelValue(literal));
                         }
                         else if (lbl is Enumerator enumerator)
                         {
@@ -189,10 +243,16 @@ namespace DotNetOrb.IdlCompiler.Symbols
                         }
                         
                         stream.WriteLine($"{indent}members.Add(new CORBA.UnionMember(\"{c.Name}\", anyLabel, {c.DataType.TypeCodeExp}, null));");
-                        stream.WriteLine($"{indent}type = CORBA.ORB.Init().CreateUnionTc({FullHelperName}.Id(), \"{(Compiler.TypeCodeFullNamespace ? FullName : Name)}\", {Discriminator.TypeCodeExp}, members.ToArray());");
+                    }
+                    if (c.IsDefault)
+                    {
+                        stream.WriteLine($"{indent}anyLabel = CORBA.ORB.Init().CreateAny();");
+                        stream.WriteLine($"{indent}anyLabel.InsertOctet(0);");
+                        stream.WriteLine($"{indent}members.Add(new CORBA.UnionMember(\"{c.Name}\", anyLabel, {c.DataType.TypeCodeExp}, null));");
                     }
                 }
             }
+            stream.WriteLine($"{indent}type = CORBA.ORB.Init().CreateUnionTc({FullHelperName}.Id(), \"{(Compiler.TypeCodeFullNamespace ? FullName : Name)}\", {Discriminator.TypeCodeExp}, members.ToArray());");
         }
 
         private void GenerateHelper(DirectoryInfo currentDir)
@@ -267,12 +327,19 @@ namespace DotNetOrb.IdlCompiler.Symbols
             stream.WriteLine();
             stream.WriteLine($"{indent}\tpublic static {MappedType} Read(CORBA.IInputStream inputStream)");
             stream.WriteLine($"{indent}\t{{");
-            stream.WriteLine($"{indent}\t\tvar result = new {MappedType}();");
             stream.WriteLine($"{indent}\t\t{Discriminator.MappedType} disc;");
             Discriminator.PrintRead($"{indent}\t\t", stream, "inputStream", "disc", 0);
+            var argument = NeedsDiscriminatorConstructor ? "disc" : "";
+            stream.WriteLine($"{indent}\t\tvar result = new {MappedType}({argument});");
             stream.WriteLine($"{indent}\t\tswitch (disc)");
             stream.WriteLine($"{indent}\t\t{{");
             PrintReadCaseStatements($"{indent}\t\t\t", stream, "inputStream", "result");
+            if (!HasExplicitDefault)
+            {
+                stream.WriteLine($"{indent}\t\t\tdefault:");
+                stream.WriteLine($"{indent}\t\t\t\tresult.SetDefault(disc);");
+                stream.WriteLine($"{indent}\t\t\t\tbreak;");
+            }
             stream.WriteLine($"{indent}\t\t}}");
             stream.WriteLine($"{indent}\t\treturn result;");
             stream.WriteLine($"{indent}\t}}");
@@ -357,6 +424,14 @@ namespace DotNetOrb.IdlCompiler.Symbols
             stream.WriteLine($"{indent}\t{{");
             stream.WriteLine($"{indent}\t}}");
             stream.WriteLine();
+            if (NeedsDiscriminatorConstructor)
+            {
+                stream.WriteLine($"{indent}\tinternal {MappedName}({Discriminator.MappedType} discriminator)");
+                stream.WriteLine($"{indent}\t{{");
+                stream.WriteLine($"{indent}\t\t_Discriminator = discriminator;");
+                stream.WriteLine($"{indent}\t}}");
+                stream.WriteLine();
+            }
             //Copy Constructor
             stream.WriteLine($"{indent}\tpublic {MappedName}({MappedName} other)");            
             stream.WriteLine($"{indent}\t{{");
@@ -365,7 +440,8 @@ namespace DotNetOrb.IdlCompiler.Symbols
             {
                 if (symbol is CaseStatement cs)
                 {
-                    stream.WriteLine($"{indent}\t\t{cs.MappedName} = other.{cs.MappedName};");
+                    var field = "_" + Utils.ToCamelCase(cs.MappedName);
+                    stream.WriteLine($"{indent}\t\t{field} = other.{field};");
                 }
             }
             stream.WriteLine($"{indent}\t}}");
@@ -381,17 +457,7 @@ namespace DotNetOrb.IdlCompiler.Symbols
             {                
                 if (symbol is CaseStatement cs)
                 {
-                    foreach (var lbl in cs.CaseLabels)
-                    {
-                        if (lbl is Literal literal)
-                        {
-                            stream.WriteLine($"{indent}\t\t\tcase {literal.ToString()}:");
-                        }
-                        else if (lbl is Enumerator enumerator)
-                        {
-                            stream.WriteLine($"{indent}\t\t\tcase {enumerator.MappedType}:");
-                        }                        
-                    }
+                    PrintLabels(indent + "\t\t\t", stream, cs);
                     if (cs.IsDefault)
                     {
                         stream.WriteLine($"{indent}\t\t\tdefault:");
@@ -425,7 +491,11 @@ namespace DotNetOrb.IdlCompiler.Symbols
             stream.WriteLine($"{indent}\t}}");
             stream.WriteLine();
             stream.WriteLine($"{indent}\tpublic {Discriminator.MappedType} _Discriminator {{ get; private set; }}");
-            stream.WriteLine();            
+            stream.WriteLine();
+            if (!HasExplicitDefault)
+            {
+                PrintSetDefault(indent + "\t", stream);
+            }
             foreach (IDLSymbol symbol in NamingScope.Symbols.Values)
             {
                 if (symbol is CaseStatement cs)
@@ -434,55 +504,27 @@ namespace DotNetOrb.IdlCompiler.Symbols
                     stream.WriteLine($"{indent}\tprivate {cs.DataType.MappedType} {fieldName};");
                     stream.WriteLine($"{indent}\tpublic {cs.DataType.MappedType} {cs.MappedName}");
                     stream.WriteLine($"{indent}\t{{");
-                    //get
+                    // A default member is inactive only when another member matches.
+                    var inactive = cs.IsDefault
+                        ? string.Join(" || ", Cases.Where(c => c != cs).SelectMany(c => c.CaseLabels)
+                            .Select(label => $"_Discriminator == {LabelValue(label)}"))
+                        : string.Join(" && ", cs.CaseLabels.Select(label => $"_Discriminator != {LabelValue(label)}"));
                     stream.WriteLine($"{indent}\t\tget");
                     stream.WriteLine($"{indent}\t\t{{");
-                    stream.Write($"{indent}\t\t\tif (");
-                    for (int i = 0; i < cs.CaseLabels.Count; i++)
+                    if (inactive.Length > 0)
                     {
-                        if (i > 0)
-                        {
-                            stream.Write($" || ");
-                        }
-                        var caseLabel = cs.CaseLabels[i];
-                        if (caseLabel is Literal literal)
-                        {
-                            stream.Write($"_Discriminator != {literal.ToString()}");
-                        }
-                        else if (caseLabel is Enumerator enumerator)
-                        {
-                            stream.Write($"_Discriminator != {enumerator.MappedType}");
-                        }
+                        stream.WriteLine($"{indent}\t\t\tif ({inactive}) throw new System.InvalidOperationException();");
                     }
-                    if (cs.IsDefault)
-                    {
-                        if (cs.CaseLabels.Count > 0)
-                        {
-                            stream.Write($" || ");
-                        }
-                        stream.Write($"_Discriminator != ({Discriminator.MappedType}) 0");
-                    }
-                    stream.WriteLine($") throw new System.InvalidOperationException();");
                     stream.WriteLine($"{indent}\t\t\treturn {fieldName};");
                     stream.WriteLine($"{indent}\t\t}}");
-                    //set
                     stream.WriteLine($"{indent}\t\tset");
-                    stream.WriteLine($"{indent}\t\t{{");               
-                    if (cs.CaseLabels.Count > 0)
+                    stream.WriteLine($"{indent}\t\t{{");
+                    if (inactive.Length > 0)
                     {
-                        var first = cs.CaseLabels.First();
-                        if (first is Literal literal)
-                        {
-                            stream.WriteLine($"{indent}\t\t\t_Discriminator = {literal.ToString()};");
-                        }
-                        else if (first is Enumerator enumerator)
-                        {
-                            stream.WriteLine($"{indent}\t\t\t_Discriminator = {enumerator.MappedType};");
-                        }                        
-                    }
-                    else if (cs.IsDefault)
-                    {
-                        stream.WriteLine($"{indent}\t\t\t_Discriminator = ({Discriminator.MappedType}) 0;");
+                        var label = cs.CaseLabels.Count > 0 ? LabelValue(cs.CaseLabels.First()) : DefaultLabel();
+                        // Preserve the wire discriminator if it already selects this member.
+                        var guard = cs.IsDefault || cs.CaseLabels.Count > 1 ? $"if ({inactive}) " : "";
+                        stream.WriteLine($"{indent}\t\t\t{guard}_Discriminator = {label};");
                     }
                     stream.WriteLine($"{indent}\t\t\t{fieldName} = value;");                    
                     stream.WriteLine($"{indent}\t\t}}");
