@@ -14,6 +14,12 @@ We welcome contributions from the community to help improve and expand the funct
 
 If you encounter any issues or have suggestions for new features, please feel free to open an issue or submit a pull request.  
 
+## Sponsor DotNetOrb
+
+If DotNetOrb helps you connect .NET applications to existing CORBA systems, consider [sponsoring DotNetOrb on GitHub](https://github.com/sponsors/mmendeza).
+
+Voluntary contributions help me maintain the IDL compiler, test interoperability with other CORBA implementations, and improve the documentation. Thank you for your support!
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
