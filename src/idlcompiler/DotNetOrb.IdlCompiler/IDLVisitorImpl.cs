@@ -760,7 +760,7 @@ namespace DotNetOrb.IdlCompiler
         public override bool VisitPragma_id([NotNull] IDLParser.Pragma_idContext context)
         {
             var name = context.scoped_name().GetText();
-            var id = context.STRING_LITERAL().GetText();
+            var id = context.STRING_LITERAL().GetText().Trim('"');
             currentScope.RepositoryIds[name] = id;
             return true;
         }
