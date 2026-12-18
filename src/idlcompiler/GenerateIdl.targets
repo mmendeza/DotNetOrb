@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <IdlCompilerDir>$(MSBuildThisFileDirectory)DotNetOrb.IdlCompiler\</IdlCompilerDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(IdlCompilerDir)DotNetOrb.IdlCompiler.csproj" ReferenceOutputAssembly="false" />
+    <Compile Remove="compiled_idls\**\*.cs" />
+  </ItemGroup>
+  <Target Name="GenerateIdl" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences">
+    <MakeDir Directories="$(IntermediateOutputPath)compiled_idls" />
+    <Exec Command="dotnet &quot;$(IdlCompilerDir)bin\$(Configuration)\$(TargetFramework)\DotNetOrb.IdlCompiler.dll&quot; -o &quot;$(IntermediateOutputPath)compiled_idls&quot; $(IdlArguments)" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)compiled_idls\**\*.cs" />
+    </ItemGroup>
+  </Target>
+</Project>
